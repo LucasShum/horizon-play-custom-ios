@@ -1,0 +1,89 @@
+name: Build Custom Horizon Play iOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'felixcarmona/dw1horizon commit SHA, tag (e.g. v0.0.14), or main'
+        required: false
+        default: 'd0332fa5bbc072d80e8e4538fe372c8a9d87270b'
+        type: string
+
+concurrency:
+  group: custom-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  openbios:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout upstream dw1horizon
+        uses: actions/checkout@v4
+        with:
+          repository: felixcarmona/dw1horizon
+          ref: ${{ inputs.upstream_ref || 'd0332fa5bbc072d80e8e4538fe372c8a9d87270b' }}
+          persist-credentials: false
+      - name: Build OpenBIOS
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-mipsel-linux-gnu g++-mipsel-linux-gnu > /dev/null
+          mkdir -p openbios
+          python3 tools/player/build.py --openbios-only openbios/openbios.bin --work "$RUNNER_TEMP/player"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openbios
+          path: openbios
+          if-no-files-found: error
+
+  ios:
+    needs: openbios
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Checkout patch repo
+        uses: actions/checkout@v4
+        with:
+          path: custom
+          persist-credentials: false
+      - name: Checkout upstream dw1horizon
+        uses: actions/checkout@v4
+        with:
+          repository: felixcarmona/dw1horizon
+          ref: ${{ inputs.upstream_ref || 'd0332fa5bbc072d80e8e4538fe372c8a9d87270b' }}
+          path: upstream
+          persist-credentials: false
+      - name: Apply custom iOS patch (Dual-Dir + 3X FF + Hold-Turbo + Online URL)
+        working-directory: upstream
+        run: |
+          git apply --check ../custom/patches/horizon-play-custom-ios.patch
+          git apply ../custom/patches/horizon-play-custom-ios.patch
+          git status --short
+      - uses: actions/download-artifact@v4
+        with:
+          name: openbios
+          path: ${{ runner.temp }}/openbios
+      - name: Build custom Horizon-Play-iOS.ipa
+        working-directory: upstream
+        run: |
+          mkdir -p "$RUNNER_TEMP/ipa"
+          python3 tools/player/ios/build_ipa.py \
+            --out "$RUNNER_TEMP/ipa/Horizon-Play-iOS.ipa" \
+            --work "$RUNNER_TEMP/player-ios" \
+            --openbios "${{ runner.temp }}/openbios/openbios.bin" \
+            --repository felixcarmona/dw1horizon
+      - name: Verify built IPA
+        run: |
+          ls -lh "$RUNNER_TEMP/ipa/Horizon-Play-iOS.ipa"
+          unzip -l "$RUNNER_TEMP/ipa/Horizon-Play-iOS.ipa" | tail -25
+          mkdir -p "$RUNNER_TEMP/x" && unzip -q "$RUNNER_TEMP/ipa/Horizon-Play-iOS.ipa" -d "$RUNNER_TEMP/x"
+          file "$RUNNER_TEMP/x/Payload/Horizon Play.app/horizon-play" "$RUNNER_TEMP/x/Payload/Horizon Play.app/Frameworks/swanstation_libretro.dylib"
+          otool -l "$RUNNER_TEMP/x/Payload/Horizon Play.app/horizon-play" | grep -A3 LC_BUILD_VERSION
+          plutil -p "$RUNNER_TEMP/x/Payload/Horizon Play.app/Info.plist" | head -30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: horizon-play-ios-custom
+          path: ${{ runner.temp }}/ipa
+          if-no-files-found: error
