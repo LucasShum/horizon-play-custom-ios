@@ -1,0 +1,576 @@
+diff --git a/tools/player/overlay.h b/tools/player/overlay.h
+--- a/tools/player/overlay.h
++++ b/tools/player/overlay.h
+@@ -17,6 +17,12 @@
+ void overlay_layout_save(FILE *f);
+ void overlay_layout_load(const char *line);
+ extern int overlay_touch_stick;   /* the touch pad's movement control: 0 the D-pad, 1 a joystick */
++extern int overlay_dual_dir;      /* 1: show both upper stick and lower D-pad simultaneously */
++extern bool overlay_ff_active;    /* true while FF is held or double-tap locked (3X speed) */
++extern bool overlay_ff_locked;    /* true while FF is double-tap locked at 3X */
++extern uint16_t overlay_turbo_mask;   /* bitmask of libretro joypad buttons locked to Hold-Turbo */
++extern int overlay_turbo_frames;      /* core frames per half-cycle for Turbo (default 3 => ~10 Hz at 1X) */
++extern int overlay_qs_action;         /* 0: none, 1: quick save requested, 2: quick load requested */
+ extern float overlay_safe_top, overlay_safe_bottom;   /* a portrait iPhone: the pixels its island and home bar cover (else 0) */
+ extern float overlay_pic_bottom;   /* a portrait window: where the game's picture ends, in pixels from the top (0: not known yet) */
+ extern int overlay_touch_size, overlay_touch_alpha;   /* the touch pad: size and opacity in percent */
+@@ -36,7 +42,7 @@
+        I_L1, I_L2, I_R1, I_R2, I_SELECT, I_START, I_PANEL, I_DOT, I_WHITE, I_MENU,
+        I_PLAY, I_GAMEPAD, I_CARD, I_POWER, I_TOUCH, I_KEYBOARD, I_CHECK, I_FAIL, I_PENCIL, I_EXPORT, I_IMPORT,
+        I_BACK, I_DROP, I_GEAR, I_SCREEN, I_SAVE, I_VOLUME, I_CAMERA, I_PAUSE, I_DIAG,
+-       I_GLOW, I_STICK, I_KNOB, I_COUNT };
++       I_GLOW, I_STICK, I_KNOB, I_FF, I_TURBO, I_L2_T, I_R2_T, I_SEL_C, I_STA_C, I_DISK, I_QSAVE, I_QLOAD, I_COUNT };
+ 
+ bool overlay_init(void);
+ void overlay_event(const SDL_Event *e, int ww, int wh);
+diff --git a/tools/player/overlay.c b/tools/player/overlay.c
+--- a/tools/player/overlay.c
++++ b/tools/player/overlay.c
+@@ -107,6 +107,11 @@
+   [I_VOLUME] = {0, 896, 128, 128}, [I_CAMERA] = {128, 896, 128, 128}, [I_PAUSE] = {256, 896, 128, 128}, [I_DIAG] = {384, 896, 128, 128},
+   [I_STICK] = {768, 256, 160, 160}, [I_KNOB] = {928, 256, 96, 96},   /* the joystick: its base and its knob */
+   [I_GLOW] = {480, 736, 128, 128},   /* a soft white glow, fading to nothing at its edge */
++  [I_FF] = {512, 896, 128, 128}, [I_TURBO] = {640, 896, 128, 128},   /* custom 3X fast-forward & Hold-Turbo buttons */
++  [I_L2_T] = {384, 336, 108, 80}, [I_R2_T] = {512, 336, 108, 80},    /* narrow same-height L2/R2 pills for touch pad */
++  [I_SEL_C] = {768, 896, 128, 128}, [I_STA_C] = {896, 896, 128, 128},/* round SELECT/START matching MENU & FF */
++  [I_DISK] = {896, 96, 128, 128},                                    /* round Disk popout toggle matching bottom row */
++  [I_QSAVE] = {768, 736, 128, 128}, [I_QLOAD] = {896, 736, 128, 128},/* popout Quick Save & Quick Load circles */
+   /* the characters of the texts (Latin from y = 1024, then Japanese and Chinese), then the controller's body: draw_glyphs */
+ };
+ 
+@@ -511,6 +516,28 @@
+   { Cell c = cells[I_WHITE]; float b[] = {8, 8, 8, 8, 0}; paint(c, sd_rbox, b, 1, 1, 1, 1); }
+   { Cell c = cells[I_MENU]; button_base(c);
+     for (int i = 0; i < 3; i++) { float s[] = {44, 46 + i * 18.0f, 84, 46 + i * 18.0f, 7}; paint(c, sd_seg, s, 0.92f, 0.92f, 0.95f, 0.95f); } }
++  { Cell c = cells[I_FF]; button_base(c);
++    float t1[] = {3, 34, 40, 34, 88, 66, 64}, t2[] = {3, 62, 40, 62, 88, 94, 64};
++    paint(c, sd_poly_fill, t1, 0.98f, 0.84f, 0.32f, 0.96f);
++    paint(c, sd_poly_fill, t2, 0.98f, 0.84f, 0.32f, 0.96f); }
++  { Cell c = cells[I_TURBO]; button_base(c);
++    float b1[] = {3, 72, 26, 42, 68, 66, 68}, b2[] = {3, 56, 102, 86, 60, 62, 60};
++    paint(c, sd_poly_fill, b1, 1.0f, 0.45f, 0.62f, 0.98f);
++    paint(c, sd_poly_fill, b2, 1.0f, 0.45f, 0.62f, 0.98f); }
++  pill(cells[I_L2_T], "L2"); pill(cells[I_R2_T], "R2");
++  { Cell c = cells[I_SEL_C]; button_base(c); text(c, "SEL"); }
++  { Cell c = cells[I_STA_C]; button_base(c); text(c, "STA"); }
++  { Cell c = cells[I_DISK]; button_base(c);
++    float body[] = {64, 64, 24, 24, 4, 5}, shut[] = {68, 50, 12, 7, 1.5f}, lab[] = {64, 78, 15, 9, 2, 4};
++    paint(c, sd_rbox_line, body, 0.48f, 0.88f, 1.0f, 0.96f);
++    paint(c, sd_rbox, shut, 0.48f, 0.88f, 1.0f, 0.96f);
++    paint(c, sd_rbox_line, lab, 0.48f, 0.88f, 1.0f, 0.96f); }
++  { Cell c = cells[I_QSAVE]; button_base(c);
++    float ring[] = {64, 64, 57, 5}; paint(c, sd_ring, ring, 0.35f, 0.92f, 0.58f, 0.95f);
++    text(c, "SV"); }
++  { Cell c = cells[I_QLOAD]; button_base(c);
++    float ring[] = {64, 64, 57, 5}; paint(c, sd_ring, ring, 0.48f, 0.78f, 1.0f, 0.95f);
++    text(c, "LD"); }
+   draw_menu_pictures();
+   draw_glyphs();
+ }
+@@ -584,17 +611,32 @@
+ typedef struct { int icon, id; float x, y, w, h; } Control;   /* centre and size, in pixels */
+ static Control controls[16];
+ static int ncontrols;
+-static float dpad_x, dpad_y, dpad_r, unit;
++static float dpad_x, dpad_y, dpad_r, stick_x, stick_y, stick_r, unit;
+ 
+ int overlay_touch_size = 100, overlay_touch_alpha = 75;
+ int overlay_touch_stick;   /* 0 the D-pad, 1 a joystick (settings.txt "stick") */
++int overlay_dual_dir = 1;  /* 1: show both upper stick and lower D-pad simultaneously */
++bool overlay_ff_active, overlay_ff_locked;
++uint16_t overlay_turbo_mask;
++int overlay_turbo_frames = 3;
++int overlay_qs_action;
++static Control popout[2];
++static bool disk_open;
+ static int stick_finger = -1;   /* the finger that holds the joystick: it keeps it wherever it slides */
+ static float stick_dx, stick_dy;   /* the knob's place from the base, in fractions of its radius (-1..1) */
++static SDL_FingerID ff_finger, turbo_finger;
++static bool ff_finger_down, ff_just_locked, ff_consumed_unlock, turbo_finger_down;
++static Uint32 ff_down_ms, ff_last_tap_ms;
++static uint16_t turbo_assign_prev;
++#define TURBO_ELIGIBLE ((1u << RETRO_DEVICE_ID_JOYPAD_X) | (1u << RETRO_DEVICE_ID_JOYPAD_B) | \
++                        (1u << RETRO_DEVICE_ID_JOYPAD_Y) | (1u << RETRO_DEVICE_ID_JOYPAD_A) | \
++                        (1u << RETRO_DEVICE_ID_JOYPAD_L) | (1u << RETRO_DEVICE_ID_JOYPAD_R) | \
++                        (1u << RETRO_DEVICE_ID_JOYPAD_L2) | (1u << RETRO_DEVICE_ID_JOYPAD_R2))
+ 
+ /* the layout the player chose (EDIT LAYOUT): for each shape of window (landscape, portrait) and each control (0..9 the
+- * buttons in controls[] order, 10 the D-pad) where it sits (a fraction of the window, once moved), its own size
+- * (a multiplier; 0 is 1). BUTTON SIZE scales every size and moves nothing. */
+-#define NITEMS 11
++ * PS1 buttons in controls[] order, 10 the stick / single directional pad, 11 FF, 12 TURBO, 13 lower D-pad in dual mode,
++ * 14 MENU, 15 DISK) where it sits (a fraction of the window, once moved), its own size (a multiplier; 0 is 1). */
++#define NITEMS 16
+ typedef struct { bool set; float x, y, scale; } Item;
+ static Item items[2][NITEMS];
+ float overlay_pic_bottom, overlay_safe_top, overlay_safe_bottom;
+@@ -623,35 +665,79 @@
+     if (fy > low - half - 0.08f * s0) fy = low - half - 0.08f * s0;
+     if (low > fy + half + 0.2f * s0) low = fy + half + 0.2f * s0;   /* SELECT and START near the pad, not at the foot */
+   }
++  (void)menu_y;
+   dpad_x = dx; dpad_y = fy; dpad_r = 0.17f * s;
+-  float pw = 0.19f * s, ph = 0.08f * s, row2 = sh_y + ph + 0.02f * s0;
++  stick_x = ww < wh ? 0.2481f * W : 0.1159f * W;
++  stick_y = ww < wh ? 0.6152f * wh : 0.3829f * wh;
++  stick_r = 0.17f * s;
++  if (overlay_dual_dir) {
++    dpad_x = ww < wh ? 0.2481f * W : 0.1159f * W;
++    dpad_y = ww < wh ? 0.7976f * wh : 0.7202f * wh;
++  }
++  float pw = 0.19f * s, pw2 = pw * (108.0f / 192.0f), ph = 0.08f * s, row2 = sh_y + ph + 0.02f * s0;
++  float util = 0.10f * s, tb_sz = 0.11f * s;
++  float bot_y = ww < wh ? 0.9263f * wh : 0.9271f * wh;
++  float sel_x = ww < wh ? 0.1891f * W : 0.0887f * W, men_x = ww < wh ? 0.3070f * W : 0.1431f * W;
++  float dsk_x = ww < wh ? 0.6434f * W : 0.8319f * W;
++  float ff_x = ww < wh ? 0.7519f * W : 0.8820f * W, sta_x = ww < wh ? 0.8605f * W : 0.9320f * W;
++  float tb_x = ww < wh ? 0.7519f * W : 0.8820f * W, tb_y = ww < wh ? 0.7976f * wh : 0.7527f * wh;
+   Control c[] = {
+     {I_TRI, RETRO_DEVICE_ID_JOYPAD_X, fx, fy - off, b, b}, {I_CROSS, RETRO_DEVICE_ID_JOYPAD_B, fx, fy + off, b, b},
+     {I_SQUARE, RETRO_DEVICE_ID_JOYPAD_Y, fx - off, fy, b, b}, {I_CIRCLE, RETRO_DEVICE_ID_JOYPAD_A, fx + off, fy, b, b},
+-    {I_L2, RETRO_DEVICE_ID_JOYPAD_L2, 0.03f * s0 + pw / 2, sh_y + ph / 2, pw, ph},
++    {I_L2_T, RETRO_DEVICE_ID_JOYPAD_L2, 0.03f * s0 + pw / 2, sh_y + ph / 2, pw2, ph},
+     {I_L1, RETRO_DEVICE_ID_JOYPAD_L, 0.03f * s0 + pw / 2, row2 + ph / 2, pw, ph},
+-    {I_R2, RETRO_DEVICE_ID_JOYPAD_R2, W - 0.03f * s0 - pw / 2, sh_y + ph / 2, pw, ph},
++    {I_R2_T, RETRO_DEVICE_ID_JOYPAD_R2, W - 0.03f * s0 - pw / 2, sh_y + ph / 2, pw2, ph},
+     {I_R1, RETRO_DEVICE_ID_JOYPAD_R, W - 0.03f * s0 - pw / 2, row2 + ph / 2, pw, ph},
+-    {I_SELECT, RETRO_DEVICE_ID_JOYPAD_SELECT, W / 2 - 0.12f * s0, low, pw * 0.85f, ph * 0.85f},
+-    {I_START, RETRO_DEVICE_ID_JOYPAD_START, W / 2 + 0.12f * s0, low, pw * 0.85f, ph * 0.85f},
+-    {I_MENU, -1, W / 2, menu_y, 0.1f * s, 0.1f * s},   /* Horizon Play's menu: always last, never moved */
++    {I_SEL_C, RETRO_DEVICE_ID_JOYPAD_SELECT, sel_x, bot_y, util, util},
++    {I_STA_C, RETRO_DEVICE_ID_JOYPAD_START, sta_x, bot_y, util, util},
++    {I_FF, -2, ff_x, bot_y, util, util},       /* custom 3X hold / double-tap lock fast-forward */
++    {I_TURBO, -3, tb_x, tb_y, tb_sz, tb_sz},   /* custom Hold-Turbo modifier */
++    {I_DISK, -4, dsk_x, bot_y, util, util},    /* custom Disk Save/Load popout toggle (item 15) */
++    {I_MENU, -1, men_x, bot_y, util, util},    /* Horizon Play's menu: always last in controls[], movable via item 14 */
+   };
+   ncontrols = (int)(sizeof c / sizeof *c);
+   memcpy(controls, c, sizeof c);
+   Item *it = items[ww < wh];
+-  for (int i = 0; i < NITEMS - 1; i++) {
++  for (int i = 0; i < 10; i++) {
+     float k = item_scale(&it[i]);
+     controls[i].w *= k; controls[i].h *= k;
+     if (it[i].set) { controls[i].x = it[i].x * ww; controls[i].y = it[i].y * wh; }
+   }
+-  dpad_r *= item_scale(&it[10]);
+-  if (it[10].set) { dpad_x = it[10].x * ww; dpad_y = it[10].y * wh; }
++  { float k = item_scale(&it[11]); controls[10].w *= k; controls[10].h *= k;
++    if (it[11].set) { controls[10].x = it[11].x * ww; controls[10].y = it[11].y * wh; } }
++  { float k = item_scale(&it[12]); controls[11].w *= k; controls[11].h *= k;
++    if (it[12].set) { controls[11].x = it[12].x * ww; controls[11].y = it[12].y * wh; } }
++  { float k = item_scale(&it[15]); controls[12].w *= k; controls[12].h *= k;
++    if (it[15].set) { controls[12].x = it[15].x * ww; controls[12].y = it[15].y * wh; } }
++  { float k = item_scale(&it[14]); controls[13].w *= k; controls[13].h *= k;
++    if (it[14].set) { controls[13].x = it[14].x * ww; controls[13].y = it[14].y * wh; } }
++  /* Popout SAVE (up-left) and LOAD (left) anchored to DISK (controls[12]), matching RetroArch minimal-ps1-asym */
++  { float dx_sv = ww < wh ? -0.0853f * W : -0.0165f * W, dy_sv = ww < wh ? -0.0501f * wh : -0.1085f * wh;
++    float dx_ld = ww < wh ? -0.1085f * W : -0.0501f * W, dy_ld = 0.0f;
++    float pw_p = controls[12].w, ph_p = controls[12].h;
++    float sv_x = clampf(controls[12].x + dx_sv, pw_p / 2, W - pw_p / 2);
++    float sv_y = clampf(controls[12].y + dy_sv, ph_p / 2, (float)wh - ph_p / 2);
++    float ld_x = clampf(controls[12].x + dx_ld, pw_p / 2, W - pw_p / 2);
++    float ld_y = clampf(controls[12].y + dy_ld, ph_p / 2, (float)wh - ph_p / 2);
++    popout[0] = (Control){I_QSAVE, -5, sv_x, sv_y, pw_p, ph_p};
++    popout[1] = (Control){I_QLOAD, -6, ld_x, ld_y, pw_p, ph_p}; }
++  if (overlay_dual_dir) {
++    stick_r *= item_scale(&it[10]);
++    if (it[10].set) { stick_x = it[10].x * ww; stick_y = it[10].y * wh; }
++    dpad_r *= item_scale(&it[13]);
++    if (it[13].set) { dpad_x = it[13].x * ww; dpad_y = it[13].y * wh; }
++  } else {
++    dpad_r *= item_scale(&it[10]);
++    if (it[10].set) { dpad_x = it[10].x * ww; dpad_y = it[10].y * wh; }
++    stick_x = dpad_x; stick_y = dpad_y; stick_r = dpad_r;
++  }
+ }
+ 
+ static uint16_t bits_at(float x, float y) {
+   uint16_t bits = 0;
+   float dx = x - dpad_x, dy = y - dpad_y, d = hypotf(dx, dy);
+-  if (!overlay_touch_stick && d < dpad_r * 1.5f && d > dpad_r * 0.15f) {   /* eight ways: 45-degree sectors around each axis */
++  float reach_d = overlay_dual_dir ? dpad_r * 1.25f : dpad_r * 1.5f;
++  if ((!overlay_touch_stick || overlay_dual_dir) && d < reach_d && d > dpad_r * 0.15f) {   /* eight ways: 45-degree sectors around each axis */
+     float a = atan2f(dy, dx) * 180 / 3.1415927f;
+     if (a > -67.5f && a < 67.5f) bits |= 1u << RETRO_DEVICE_ID_JOYPAD_RIGHT;
+     if (a > 112.5f || a < -112.5f) bits |= 1u << RETRO_DEVICE_ID_JOYPAD_LEFT;
+@@ -708,8 +794,15 @@
+ }
+ 
+ static void item_box(int i, float *x, float *y, float *w, float *h) {   /* item i's centre and size now */
+-  if (i < NITEMS - 1) { *x = controls[i].x; *y = controls[i].y; *w = controls[i].w; *h = controls[i].h; }
+-  else { *x = dpad_x; *y = dpad_y; *w = *h = dpad_r * 2; }
++  if (i < 10) { *x = controls[i].x; *y = controls[i].y; *w = controls[i].w; *h = controls[i].h; }
++  else if (i == 10) {
++    if (overlay_dual_dir) { *x = stick_x; *y = stick_y; *w = *h = stick_r * 2; }
++    else { *x = dpad_x; *y = dpad_y; *w = *h = dpad_r * 2; }
++  } else if (i == 11) { *x = controls[10].x; *y = controls[10].y; *w = controls[10].w; *h = controls[10].h; }
++  else if (i == 12) { *x = controls[11].x; *y = controls[11].y; *w = controls[11].w; *h = controls[11].h; }
++  else if (i == 13) { *x = dpad_x; *y = dpad_y; *w = *h = dpad_r * 2; }
++  else if (i == 14) { *x = controls[13].x; *y = controls[13].y; *w = controls[13].w; *h = controls[13].h; }
++  else { *x = controls[12].x; *y = controls[12].y; *w = controls[12].w; *h = controls[12].h; }
+ }
+ 
+ /* the control's place is kept from now on (a size change would otherwise move a default place) */
+@@ -721,6 +814,8 @@
+ 
+ void overlay_edit_start(void) {
+   overlay_edit = true; overlay_edit_ended = false; sel = -1; dragging = false;
++  ff_finger_down = false; turbo_finger_down = false; turbo_assign_prev = 0; disk_open = false;
++  overlay_ff_active = overlay_ff_locked;
+   memset(fingers, 0, sizeof fingers);
+ }
+ void overlay_edit_stop(void) {
+@@ -753,6 +848,7 @@
+     }
+     int best = -1; float best_d = 1e9f;   /* the control whose centre is nearest, among those the finger is on */
+     for (int i = 0; i < NITEMS; i++) {
++      if (!overlay_dual_dir && i == 13) continue;
+       float cx, cy, w, h; item_box(i, &cx, &cy, &w, &h);
+       float m = 0.02f * unit;
+       if (fabsf(x - cx) > w / 2 + m || fabsf(y - cy) > h / 2 + m) continue;
+@@ -826,7 +922,64 @@
+     /* a Mac trackpad's fingers are where they sit on the trackpad, not on the screen: its clicks come as the mouse */
+     if (e != &as_touch && SDL_GetTouchDeviceType(e->tfinger.touchId) == SDL_TOUCH_DEVICE_INDIRECT_RELATIVE) break;
+     if (overlay_edit) { edit_event(e, ww, wh); break; }
++    if (e->type == SDL_FINGERUP && ff_finger_down && e->tfinger.fingerId == ff_finger) {
++      Uint32 now = SDL_GetTicks();
++      ff_finger_down = false;
++      if (!overlay_ff_locked && !ff_consumed_unlock && !ff_just_locked && now - ff_down_ms < 280)
++        ff_last_tap_ms = now;
++      else
++        ff_last_tap_ms = 0;
++      ff_just_locked = false;
++      ff_consumed_unlock = false;
++      overlay_ff_active = overlay_ff_locked;
++      break;
++    }
++    if (e->type == SDL_FINGERUP && turbo_finger_down && e->tfinger.fingerId == turbo_finger) {
++      turbo_finger_down = false;
++      turbo_assign_prev = 0;
++      break;
++    }
++    if (e->type == SDL_FINGERMOTION && ((ff_finger_down && e->tfinger.fingerId == ff_finger)
++                                        || (turbo_finger_down && e->tfinger.fingerId == turbo_finger))) break;
+     if (!menu_open && remap_step < 0) touch_shown = true;
++    if (e->type == SDL_FINGERDOWN && !menu_open && remap_step < 0 && touch_shown) {
++      layout(ww, wh);
++      float px = e->tfinger.x * ww, py = e->tfinger.y * wh;
++      Control *m = &controls[ncontrols - 1];
++      if (fabsf(px - m->x) < m->w * 0.7f && fabsf(py - m->y) < m->h * 0.7f) {
++        disk_open = false; overlay_menu_tapped = true; break;
++      }
++      if (disk_open) {
++        if (fabsf(px - popout[0].x) < popout[0].w * 0.7f && fabsf(py - popout[0].y) < popout[0].h * 0.7f) {
++          overlay_qs_action = 1; disk_open = false; break;
++        }
++        if (fabsf(px - popout[1].x) < popout[1].w * 0.7f && fabsf(py - popout[1].y) < popout[1].h * 0.7f) {
++          overlay_qs_action = 2; disk_open = false; break;
++        }
++      }
++      Control *dk = &controls[12];
++      if (fabsf(px - dk->x) < dk->w * 0.7f && fabsf(py - dk->y) < dk->h * 0.7f) {
++        disk_open = !disk_open; break;
++      }
++      Control *ff = &controls[10];
++      if (!ff_finger_down && fabsf(px - ff->x) < ff->w * 0.7f && fabsf(py - ff->y) < ff->h * 0.7f) {
++        Uint32 now = SDL_GetTicks();
++        ff_finger_down = true; ff_finger = e->tfinger.fingerId; ff_down_ms = now;
++        ff_just_locked = false; ff_consumed_unlock = false;
++        if (overlay_ff_locked) {
++          overlay_ff_locked = false; ff_consumed_unlock = true; ff_last_tap_ms = 0;
++        } else if (ff_last_tap_ms && now - ff_last_tap_ms <= 350) {
++          overlay_ff_locked = true; ff_just_locked = true; ff_last_tap_ms = 0;
++        }
++        overlay_ff_active = overlay_ff_locked || (!ff_consumed_unlock && ff_finger_down);
++        break;
++      }
++      Control *tb = &controls[11];
++      if (!turbo_finger_down && fabsf(px - tb->x) < tb->w * 0.7f && fabsf(py - tb->y) < tb->h * 0.7f) {
++        turbo_finger_down = true; turbo_finger = e->tfinger.fingerId; turbo_assign_prev = 0;
++        break;
++      }
++    }
+     int free_slot = -1, slot = -1;
+     for (int i = 0; i < 10; i++) {
+       if (fingers[i].down && fingers[i].id == e->tfinger.fingerId) slot = i;
+@@ -840,13 +993,6 @@
+       break;
+     }
+     if (e->type == SDL_FINGERDOWN && menu_open) break;   /* the menu has its own touch */
+-    if (e->type == SDL_FINGERDOWN) {   /* the menu button works on the first touch */
+-      layout(ww, wh);
+-      Control *m = &controls[ncontrols - 1];
+-      if (fabsf(e->tfinger.x * ww - m->x) < m->w * 0.7f && fabsf(e->tfinger.y * wh - m->y) < m->h * 0.7f && touch_shown) {
+-        overlay_menu_tapped = true; break;
+-      }
+-    }
+     fingers[slot].id = e->tfinger.fingerId;
+     fingers[slot].x = e->tfinger.x * ww; fingers[slot].y = e->tfinger.y * wh;
+     fingers[slot].down = e->type != SDL_FINGERUP;
+@@ -860,6 +1006,8 @@
+       default: break;
+       }
+     touch_shown = false;
++    ff_finger_down = false; turbo_finger_down = false; turbo_assign_prev = 0; disk_open = false;
++    overlay_ff_active = overlay_ff_locked;
+     memset(fingers, 0, sizeof fingers);
+     break;
+   }
+@@ -868,15 +1016,20 @@
+ uint16_t overlay_touch_bits(int ww, int wh) {
+   layout(ww, wh);
+   touch_now = 0;
+-  if (stick_finger >= 0 && (!touch_shown || !overlay_touch_stick || !fingers[stick_finger].down)) stick_finger = -1;
++  bool use_stick = overlay_dual_dir || overlay_touch_stick;
++  if (stick_finger >= 0 && (!touch_shown || !use_stick || !fingers[stick_finger].down)) stick_finger = -1;
+   if (stick_finger < 0) stick_dx = stick_dy = 0;
+   if (touch_shown)
+     for (int i = 0; i < 10; i++) {
+       if (!fingers[i].down) continue;
+-      if (overlay_touch_stick && stick_finger < 0 && !overlay_edit
+-          && hypotf(fingers[i].x - dpad_x, fingers[i].y - dpad_y) < dpad_r * 1.5f) stick_finger = i;   /* a touch on the base takes it */
++      if (use_stick && stick_finger < 0 && !overlay_edit) {
++        float ds = hypotf(fingers[i].x - stick_x, fingers[i].y - stick_y);
++        float dd = hypotf(fingers[i].x - dpad_x, fingers[i].y - dpad_y);
++        float lim = overlay_dual_dir ? stick_r * 1.25f : stick_r * 1.5f;
++        if (ds < lim && (!overlay_dual_dir || ds <= dd)) stick_finger = i;
++      }
+       if (i == stick_finger) {   /* the joystick: the knob follows the finger, up to the base's edge; a push past 0.35 is a direction */
+-        float dx = (fingers[i].x - dpad_x) / dpad_r, dy = (fingers[i].y - dpad_y) / dpad_r, d = hypotf(dx, dy);
++        float dx = (fingers[i].x - stick_x) / stick_r, dy = (fingers[i].y - stick_y) / stick_r, d = hypotf(dx, dy);
+         if (d > 1) { dx /= d; dy /= d; }
+         stick_dx = dx; stick_dy = dy;
+         if (dx > 0.35f) touch_now |= 1u << RETRO_DEVICE_ID_JOYPAD_RIGHT;
+@@ -885,6 +1038,15 @@
+         if (dy < -0.35f) touch_now |= 1u << RETRO_DEVICE_ID_JOYPAD_UP;
+       } else touch_now |= bits_at(fingers[i].x, fingers[i].y);
+     }
++  if (turbo_finger_down && !overlay_edit) {
++    uint16_t assign = touch_now & TURBO_ELIGIBLE;
++    uint16_t newly = assign & ~turbo_assign_prev;
++    if (newly) overlay_turbo_mask ^= newly;
++    turbo_assign_prev = assign;
++    touch_now &= ~TURBO_ELIGIBLE;
++  } else {
++    turbo_assign_prev = 0;
++  }
+   return touch_now;
+ }
+ 
+@@ -1349,7 +1511,7 @@
+     if (overlay_edit) quad(I_WHITE, ww / 2.0f, wh / 2.0f, (float)ww, (float)wh, 0, 0.4f, ww, wh);
+     const float a = overlay_edit ? fmaxf(overlay_touch_alpha / 100.0f, 0.8f) : overlay_touch_alpha / 100.0f;
+     uint16_t on = overlay_edit ? 0 : touch_now;
+-    float d = dpad_r * 2;
++    float d = dpad_r * 2, sd = stick_r * 2;
+     static const int dirs[4] = {RETRO_DEVICE_ID_JOYPAD_RIGHT, RETRO_DEVICE_ID_JOYPAD_DOWN, RETRO_DEVICE_ID_JOYPAD_LEFT,
+                                 RETRO_DEVICE_ID_JOYPAD_UP};
+     if (overlay_edit && sel >= 0) {   /* the chosen control: a glow behind it */
+@@ -1359,23 +1521,42 @@
+         quad(I_GLOW, x, y, w * 1.7f, h * 1.7f, 1, 0.7f, ww, wh);
+       }
+     }
+-    if (overlay_touch_stick) {   /* the joystick: its base, and the knob where the finger holds it */
+-      quad(I_STICK, dpad_x, dpad_y, d, d, 1, a, ww, wh);
+-      quad(I_KNOB, dpad_x + stick_dx * dpad_r * 0.6f, dpad_y + stick_dy * dpad_r * 0.6f, d * 0.42f, d * 0.42f,
++    if (overlay_dual_dir || overlay_touch_stick) {   /* the joystick: its base, and the knob where the finger holds it */
++      quad(I_STICK, stick_x, stick_y, sd, sd, 1, a, ww, wh);
++      quad(I_KNOB, stick_x + stick_dx * stick_r * 0.6f, stick_y + stick_dy * stick_r * 0.6f, sd * 0.42f, sd * 0.42f,
+            (stick_dx || stick_dy) ? 1.4f : 1, (stick_dx || stick_dy) ? 1 : a, ww, wh);
+     }
+-    else
+-    for (int k = 0; k < 4; k++)   /* a lit dot on a pressed arm */
+-      if (on & (1u << dirs[k])) {
+-        float ang = k * 1.5707963f;
+-        quad(I_DOT, dpad_x + cosf(ang) * d * 0.31f, dpad_y + sinf(ang) * d * 0.31f, d * 0.3f, d * 0.3f, 1, 0.6f, ww, wh);
+-      }
+-    if (!overlay_touch_stick) quad(I_DPAD, dpad_x, dpad_y, d, d, 1, a, ww, wh);   /* over the lit arms */
++    if (overlay_dual_dir || !overlay_touch_stick) {
++      for (int k = 0; k < 4; k++)   /* a lit dot on a pressed arm */
++        if (on & (1u << dirs[k])) {
++          float ang = k * 1.5707963f;
++          quad(I_DOT, dpad_x + cosf(ang) * d * 0.31f, dpad_y + sinf(ang) * d * 0.31f, d * 0.3f, d * 0.3f, 1, 0.6f, ww, wh);
++        }
++      quad(I_DPAD, dpad_x, dpad_y, d, d, 1, a, ww, wh);   /* over the lit arms */
++    }
+     for (int i = 0; i < ncontrols; i++) {
+       Control *c = &controls[i];
+-      bool pressed = on & (1u << c->id);
++      bool pressed = c->id >= 0 && (on & (1u << c->id));
++      bool turbo_on = !overlay_edit && c->id >= 0 && (overlay_turbo_mask & (1u << c->id));
++      if (c->icon == I_FF) pressed = !overlay_edit && overlay_ff_active;
++      else if (c->icon == I_TURBO) pressed = !overlay_edit && turbo_finger_down;
++      else if (c->icon == I_DISK) pressed = !overlay_edit && disk_open;
++      if (turbo_on) quad(I_GLOW, c->x, c->y, c->w * 1.45f, c->h * 1.45f, 1, 0.55f, ww, wh);
++      else if (c->icon == I_FF && pressed) quad(I_GLOW, c->x, c->y, c->w * 1.55f, c->h * 1.55f, 1, 0.7f, ww, wh);
++      else if (c->icon == I_DISK && pressed) quad(I_GLOW, c->x, c->y, c->w * 1.55f, c->h * 1.55f, 1, 0.7f, ww, wh);
++      else if (c->icon == I_TURBO && !overlay_edit && (turbo_finger_down || overlay_turbo_mask))
++        quad(I_GLOW, c->x, c->y, c->w * 1.5f, c->h * 1.5f, 1, turbo_finger_down ? 0.75f : 0.4f, ww, wh);
+       float grow = pressed ? 0.92f : 1;
+       quad(c->icon, c->x, c->y, c->w * grow, c->h * grow, pressed ? 1.6f : 1, pressed ? 1 : a, ww, wh);
++      if (c->icon == I_FF && !overlay_edit && overlay_ff_locked)
++        overlay_string("3X", c->x, c->y - c->h * 0.72f, c->h * 0.34f, c->w * 1.4f, 1.2f, 1);
++    }
++    if ((disk_open && !overlay_edit) || (overlay_edit && sel == 15)) {
++      for (int p = 0; p < 2; p++) {
++        Control *pc = &popout[p];
++        quad(I_GLOW, pc->x, pc->y, pc->w * 1.45f, pc->h * 1.45f, 1, 0.45f, ww, wh);
++        quad(pc->icon, pc->x, pc->y, pc->w, pc->h, 1.15f, fmaxf(a, 0.85f), ww, wh);
++      }
+     }
+     if (overlay_edit) {
+       float x0, y0, w0, h0;
+diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
+--- a/tools/player/horizon_play.c
++++ b/tools/player/horizon_play.c
+@@ -784,6 +784,7 @@
+ static int settings_auto_width = -1;
+ /* menu_speed (menu.c): "speed 1|2|4" */
+ static int settings_autoupdate = 1;   /* AUTO UPDATE: a newer release downloads while the game runs (default yes) */
++static int qs_active_slot = 0;        /* Touch Save/Load popout slot (0..7; follows last menu slot, default Slot 1) */
+ static const char *const wide_names[WIDE_CHOICES] = {"auto", "off", "16:9", "16:10", "18:9", "20:9"};
+ 
+ static void settings_load(void) {
+@@ -810,6 +811,7 @@
+     if (sscanf(line, "touch_size %d", &v) == 1 && v >= 50 && v <= 150) overlay_touch_size = v;
+     if (sscanf(line, "touch_opacity %d", &v) == 1 && v >= 10 && v <= 100) overlay_touch_alpha = v;
+     if (sscanf(line, "stick %d", &v) == 1 && (v == 0 || v == 1)) overlay_touch_stick = v;
++    if (sscanf(line, "qs_slot %d", &v) == 1 && v >= 0 && v < QS_SLOTS) qs_active_slot = v;
+     overlay_layout_load(line);
+   }
+   fclose(f);
+@@ -827,7 +829,7 @@
+   fprintf(f, "auto_pause %d\n", menu_auto_pause);
+   fprintf(f, "auto_res %d\n", menu_auto_res);
+   fprintf(f, "pgxp %d\nfilter %s\n", menu_pgxp, filter_words[menu_filter >= FILTER_OFF && menu_filter <= FILTER_XBR ? menu_filter : FILTER_OFF]);
+-  fprintf(f, "touch_size %d\ntouch_opacity %d\nstick %d\n", overlay_touch_size, overlay_touch_alpha, overlay_touch_stick);
++  fprintf(f, "touch_size %d\ntouch_opacity %d\nstick %d\nqs_slot %d\n", overlay_touch_size, overlay_touch_alpha, overlay_touch_stick, qs_active_slot);
+   overlay_layout_save(f);
+   fprintf(f, "auto_update %d\n", settings_autoupdate);
+   fprintf(f, "language %s\n", lang_choice() < 0 ? "auto" : lang_code(lang_choice()));
+@@ -1906,6 +1908,14 @@
+ }
+ #endif
+ 
++static uint16_t apply_turbo(uint16_t raw) {
++  uint16_t tb = raw & overlay_turbo_mask;
++  if (!tb) return raw;
++  int p = overlay_turbo_frames > 0 ? overlay_turbo_frames : 3;
++  bool on = ((core_frames / (long long)p) & 1LL) == 0;
++  return on ? raw : (uint16_t)(raw & ~tb);
++}
++
+ static void core_step(void) {
+ #ifdef HORIZON_IOS
+   Uint64 began = SDL_GetPerformanceCounter();
+@@ -2255,6 +2265,8 @@
+       if (eq && line[0] != '#') {
+         *eq = 0;
+         if (!strcmp(line, "stream")) { if (!stream_port) stream_port = atoi(eq + 1); }
++        else if (!strcmp(line, "dual_dir")) { overlay_dual_dir = atoi(eq + 1) ? 1 : 0; }
++        else if (!strcmp(line, "turbo_frames")) { int tf = atoi(eq + 1); if (tf >= 1 && tf <= 30) overlay_turbo_frames = tf; }
+         else if (!strncmp(line, "online", 6)) { if (strcmp(line, "online") || !online_url[0]) online_option(line, eq + 1); }   /* (--online wins) */
+         else set_option(SDL_strdup(line), SDL_strdup(eq + 1));
+       }
+@@ -2615,6 +2627,7 @@
+         else if (a == MENU_SCREENSHOT) do_screenshot();
+         else if (a == MENU_DIAG) do_diagnostics();
+         else if (a == MENU_TOUCHPAD || a == MENU_SPEED || a == MENU_VOLUME || a == MENU_AUTOPAUSE || a == MENU_AUTORES) {
++          if (a == MENU_SPEED) { overlay_ff_locked = false; overlay_ff_active = false; }
+           if (a == MENU_AUTORES && !menu_auto_res && ar_now != ar_cap) ar_apply(ar_cap);   /* NO: back to the chosen scale */
+           settings_save();
+         }
+@@ -2636,8 +2649,8 @@
+         }
+         else if (a == MENU_EXPORT || a == MENU_IMPORT) card_action(a);
+         else if (a == MENU_QS_OPEN) qs_refresh_menu();
+-        else if (a == MENU_QS_SAVE) { int r = qs_do_save(menu_qs_slot); qs_refresh_menu(); menu_qs_result(r); }
+-        else if (a == MENU_QS_LOAD) { int r = qs_do_load(menu_qs_slot); qs_refresh_menu(); menu_qs_result(r); }
++        else if (a == MENU_QS_SAVE) { qs_active_slot = menu_qs_slot; settings_save(); int r = qs_do_save(menu_qs_slot); qs_refresh_menu(); menu_qs_result(r); }
++        else if (a == MENU_QS_LOAD) { qs_active_slot = menu_qs_slot; settings_save(); int r = qs_do_load(menu_qs_slot); qs_refresh_menu(); menu_qs_result(r); }
+         else if (a == MENU_QS_DELETE) { qs_delete(menu_qs_slot); qs_refresh_menu(); menu_qs_result(QR_DELETED); }
+ #ifdef __ANDROID__
+         else if (a == MENU_UPDATE_START) {   /* the game is put away, the update screen starts, this process ends */
+@@ -2677,6 +2690,26 @@
+       boot_ms += SDL_GetTicks() - loop_ms;   /* the start's time leaves out the time in the menu */
+       continue;
+     }
++    if (overlay_qs_action && !menu_open && remap_step < 0 && !overlay_edit) {
++      int act = overlay_qs_action;
++      overlay_qs_action = 0;
++      char msg[64];
++      if (act == 1) {
++        int r = qs_do_save(qs_active_slot);
++        if (r == QR_SAVED) snprintf(msg, sizeof msg, "SAVED SLOT %d", qs_active_slot + 1);
++        else snprintf(msg, sizeof msg, "%s", r == QR_BUSY ? "PLEASE WAIT..." : "SAVE FAILED");
++      } else {
++        int r = qs_do_load(qs_active_slot);
++        if (r == QR_LOADED) {
++          if (audio_dev) SDL_ClearQueuedAudio(audio_dev);
++          snprintf(msg, sizeof msg, "LOADED SLOT %d", qs_active_slot + 1);
++        } else if (r == QR_OLD) snprintf(msg, sizeof msg, "OLDER VERSION - USE MENU");
++        else if (r == QR_NOT_NOW) snprintf(msg, sizeof msg, "NOT NOW");
++        else if (r == QR_BUSY) snprintf(msg, sizeof msg, "PLEASE WAIT...");
++        else snprintf(msg, sizeof msg, "NO SAVE IN SLOT %d", qs_active_slot + 1);
++      }
++      overlay_set_notice(msg, SDL_GetTicks() + 1500);
++    }
+     if (restart_asked) {   /* a new memory card: the game starts again, fast, to read it */
+       restart_asked = false;
+       resume_drop();
+@@ -2686,16 +2719,17 @@
+       if (booting) SDL_GL_SetSwapInterval(0);
+     }
+     { int ww, wh; SDL_GL_GetDrawableSize(window, &ww, &wh); bits |= overlay_touch_bits(ww, wh); }
+-    pad_bits = bits; pad2_bits = bits2;
+-    /* GAME SPEED: x2 and x4 run that many of the console's frames for each one shown (the input stays what it was at the
+-     * start of the batch). The sound is muted then: playing every other frame's sound, or all of it faster, glitches; the
+-     * pitch and the pace of the music stay right at x1 */
+-    { int extra = !booting && game_started && menu_speed > 1 ? menu_speed - 1 : 0;
++    pad2_bits = bits2;
++    /* GAME SPEED: x2, x4 or custom touch 3X FF run that many of the console's frames for each one shown.
++     * Hold-Turbo modulates locked buttons per core frame so 1X and 3X produce identical clean pulse widths. */
++    int eff_speed = overlay_ff_active ? 3 : menu_speed;
++    { int extra = !booting && game_started && eff_speed > 1 ? eff_speed - 1 : 0;
+       static int was_fast; if (!!extra != was_fast) { was_fast = !!extra; if (audio_dev) SDL_ClearQueuedAudio(audio_dev); }
+       audio_muted = extra > 0;
+-      for (int i = 0; i < extra; i++) core_step();
++      for (int i = 0; i < extra; i++) { pad_bits = apply_turbo(bits); core_step(); }
+     }
+     if (ar_test_ms_per_scale > 0 && frame < ar_test_slow_until) SDL_Delay((Uint32)(ar_test_ms_per_scale * ar_scales[ar_now]));   /* (tests) a slow machine */
++    pad_bits = apply_turbo(bits);
+     core_step();
+     frame++;
+     qs_script_tick(frame);
+@@ -2737,7 +2771,7 @@
+       else if (now - ar_last >= 1000) {
+         double fps = ar_frames_since * 1000.0 / (now - ar_last);
+         double want = av.timing.fps > 0 ? av.timing.fps : 59.82;
+-        bool active = menu_auto_res && !booting && game_started && menu_speed == 1 && !menu_open && !paused && !overlay_paused
++        bool active = menu_auto_res && !booting && game_started && eff_speed == 1 && !menu_open && !paused && !overlay_paused
+                       && now >= ar_settle_until && ar_n > 1;
+         if (!active) { ar_bad = 0; ar_clean_ms = 0; }
+         else if (fps < want * 0.88) { ar_bad++; ar_clean_ms = 0; }
+@@ -2789,7 +2823,7 @@
+      * by a frame; then the next frame runs without being shown, so the game and its music keep their pace and the
+      * screen holds its picture one refresh longer. The queue counts at its highest over the last three frames: the
+      * sound device takes it in bites of about 23 ms, so a single reading swings that much. */
+-    if (audio_dev && run_frames < 0 && menu_speed == 1) {
++    if (audio_dev && run_frames < 0 && eff_speed == 1) {
+       static Uint32 q_seen[3]; static int q_at; static bool skipped;
+       q_seen[q_at++ % 3] = SDL_GetQueuedAudioSize(audio_dev);
+       Uint32 top = SDL_max(q_seen[0], SDL_max(q_seen[1], q_seen[2]));
+diff --git a/tools/player/ios/build_ipa.py b/tools/player/ios/build_ipa.py
+--- a/tools/player/ios/build_ipa.py
++++ b/tools/player/ios/build_ipa.py
+@@ -113,7 +113,8 @@
+     import re
+     bundle = re.match(r'\d+(?:\.\d+){0,2}', ver.lstrip('v'))   # iOS wants digits and dots only (no -dev.1+hash)
+     ios_cmake(PLAYER, host, a.jobs, f'-DHORIZON_VERSION={ver.lstrip("v")}', f'-DHORIZON_REPOSITORY={repo}',
+-              f'-DHORIZON_BUNDLE_VERSION={bundle.group(0) if bundle else "0.0.0"}')
++              f'-DHORIZON_BUNDLE_VERSION={bundle.group(0) if bundle else "0.0.0"}',
++              f'-DHORIZON_ONLINE_URL={player_build.ONLINE_URL}')
+     app_src = find_dir(host, 'horizon-play.app')
+ 
+     sw = checkout_core(work)
