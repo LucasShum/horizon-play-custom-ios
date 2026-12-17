@@ -1,7 +1,7 @@
 diff --git a/tools/player/overlay.h b/tools/player/overlay.h
 --- a/tools/player/overlay.h
 +++ b/tools/player/overlay.h
-@@ -17,6 +17,12 @@
+@@ -17,6 +17,13 @@
  void overlay_layout_save(FILE *f);
  void overlay_layout_load(const char *line);
  extern int overlay_touch_stick;   /* the touch pad's movement control: 0 the D-pad, 1 a joystick */
@@ -9,12 +9,13 @@ diff --git a/tools/player/overlay.h b/tools/player/overlay.h
 +extern bool overlay_ff_active;    /* true while FF is held or double-tap locked (3X speed) */
 +extern bool overlay_ff_locked;    /* true while FF is double-tap locked at 3X */
 +extern uint16_t overlay_turbo_mask;   /* bitmask of libretro joypad buttons locked to Hold-Turbo */
++extern uint16_t overlay_turbo_fired;  /* bitmask of turbo-locked buttons currently outputting ON (for glow pulse) */
 +extern int overlay_turbo_frames;      /* core frames per half-cycle for Turbo (default 3 => ~10 Hz at 1X) */
 +extern int overlay_qs_action;         /* 0: none, 1: quick save requested, 2: quick load requested */
  extern float overlay_safe_top, overlay_safe_bottom;   /* a portrait iPhone: the pixels its island and home bar cover (else 0) */
  extern float overlay_pic_bottom;   /* a portrait window: where the game's picture ends, in pixels from the top (0: not known yet) */
  extern int overlay_touch_size, overlay_touch_alpha;   /* the touch pad: size and opacity in percent */
-@@ -36,7 +42,7 @@
+@@ -36,7 +43,7 @@
         I_L1, I_L2, I_R1, I_R2, I_SELECT, I_START, I_PANEL, I_DOT, I_WHITE, I_MENU,
         I_PLAY, I_GAMEPAD, I_CARD, I_POWER, I_TOUCH, I_KEYBOARD, I_CHECK, I_FAIL, I_PENCIL, I_EXPORT, I_IMPORT,
         I_BACK, I_DROP, I_GEAR, I_SCREEN, I_SAVE, I_VOLUME, I_CAMERA, I_PAUSE, I_DIAG,
@@ -78,7 +79,7 @@ diff --git a/tools/player/overlay.c b/tools/player/overlay.c
  int overlay_touch_stick;   /* 0 the D-pad, 1 a joystick (settings.txt "stick") */
 +int overlay_dual_dir = 1;  /* 1: show both upper stick and lower D-pad simultaneously */
 +bool overlay_ff_active, overlay_ff_locked;
-+uint16_t overlay_turbo_mask;
++uint16_t overlay_turbo_mask, overlay_turbo_fired;
 +int overlay_turbo_frames = 3;
 +int overlay_qs_action;
 +static Control popout[2];
@@ -367,7 +368,7 @@ diff --git a/tools/player/overlay.c b/tools/player/overlay.c
      static const int dirs[4] = {RETRO_DEVICE_ID_JOYPAD_RIGHT, RETRO_DEVICE_ID_JOYPAD_DOWN, RETRO_DEVICE_ID_JOYPAD_LEFT,
                                  RETRO_DEVICE_ID_JOYPAD_UP};
      if (overlay_edit && sel >= 0) {   /* the chosen control: a glow behind it */
-@@ -1359,23 +1521,42 @@
+@@ -1359,23 +1521,45 @@
          quad(I_GLOW, x, y, w * 1.7f, h * 1.7f, 1, 0.7f, ww, wh);
        }
      }
@@ -402,7 +403,10 @@ diff --git a/tools/player/overlay.c b/tools/player/overlay.c
 +      if (c->icon == I_FF) pressed = !overlay_edit && overlay_ff_active;
 +      else if (c->icon == I_TURBO) pressed = !overlay_edit && turbo_finger_down;
 +      else if (c->icon == I_DISK) pressed = !overlay_edit && disk_open;
-+      if (turbo_on) quad(I_GLOW, c->x, c->y, c->w * 1.45f, c->h * 1.45f, 1, 0.55f, ww, wh);
++      if (turbo_on) {
++        float ga = pressed ? ((overlay_turbo_fired & (1u << c->id)) ? 0.85f : 0.28f) : 0.50f;
++        quad(I_GLOW, c->x, c->y, c->w * 1.45f, c->h * 1.45f, 1, ga, ww, wh);
++      }
 +      else if (c->icon == I_FF && pressed) quad(I_GLOW, c->x, c->y, c->w * 1.55f, c->h * 1.55f, 1, 0.7f, ww, wh);
 +      else if (c->icon == I_DISK && pressed) quad(I_GLOW, c->x, c->y, c->w * 1.55f, c->h * 1.55f, 1, 0.7f, ww, wh);
 +      else if (c->icon == I_TURBO && !overlay_edit && (turbo_finger_down || overlay_turbo_mask))
@@ -424,15 +428,107 @@ diff --git a/tools/player/overlay.c b/tools/player/overlay.c
 diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
 --- a/tools/player/horizon_play.c
 +++ b/tools/player/horizon_play.c
-@@ -784,6 +784,7 @@
+@@ -284,6 +284,7 @@
+   case WIDE_16_9: ratio = 16.0 / 9; break;
+   case WIDE_16_10: ratio = 16.0 / 10; break;
+   case WIDE_18_9: ratio = 18.0 / 9; break;
++  case WIDE_195_9: ratio = 19.5 / 9; break;
+   case WIDE_20_9: ratio = 20.0 / 9; break;
+   default: {   /* the screen's own shape, in landscape */
+     int lo = w < h ? w : h, hi = w < h ? h : w;
+@@ -709,23 +710,75 @@
+  * the pace, see the main loop). */
+ static double audio_ratio = 1, audio_pos = -1;   /* audio_pos: the read position, -1 = the previous batch's last */
+ static int16_t audio_last[2];
+-static bool audio_muted;   /* GAME SPEED x2 and x4 */
++static bool audio_muted;   /* GAME SPEED x2/x3/x4 when ff_mute=1 */
++static bool ff_mute;       /* options.txt ff_mute=1 to mute during fast-forward (default 0: smooth resampled) */
++static float audio_lp[2];  /* 1-pole low-pass filter state for anti-aliasing fast-forward audio */
++static double audio_ds_pos;/* fractional downsampler phase during fast-forward (step > 1.05) */
++static int audio_fade_rem; /* remaining 64-sample (~1.45 ms) fade-in samples after speed/queue transitions */
++static Uint32 audio_max_queue; /* byte cap (~166 ms) used during fast-forward to prevent latency buildup */
+ static long long core_frames;   /* the console's frames run (a presented frame is 1, 2 or 4 of them) */
++static void audio_apply_fade(int16_t *buf, size_t frames) {
++  if (audio_fade_rem <= 0) return;
++  for (size_t i = 0; i < frames && audio_fade_rem > 0; i++) {
++    float g = (64.0f - (float)audio_fade_rem) / 64.0f;
++    buf[i * 2] = (int16_t)(buf[i * 2] * g);
++    buf[i * 2 + 1] = (int16_t)(buf[i * 2 + 1] * g);
++    audio_fade_rem--;
++  }
++}
+ static void audio_push_raw(const int16_t *d, size_t frames) {
+   if (!audio_dev || booting || !frames || audio_muted) return;
+-  if (audio_ratio == 1) { SDL_QueueAudio(audio_dev, d, (Uint32)(frames * 4)); return; }
+   static int16_t out[2048 * 2];
++  double step = audio_ratio > 0.05 ? 1.0 / audio_ratio : 1.0;
++  if (step > 1.05) {
++    /* Fast-forward anti-aliased downsampler: 1-pole low-pass filter + fractional decimation */
++    if (audio_max_queue && SDL_GetQueuedAudioSize(audio_dev) > audio_max_queue) {
++      audio_lp[0] = (float)d[frames * 2 - 2]; audio_lp[1] = (float)d[frames * 2 - 1];
++      audio_fade_rem = 64;
++      return;
++    }
++    float alpha = (float)(1.0 / (step * 1.1));
++    if (alpha > 1.0f) alpha = 1.0f;
++    size_t n = 0;
++    for (size_t j = 0; j < frames; j++) {
++      audio_lp[0] += alpha * ((float)d[j * 2] - audio_lp[0]);
++      audio_lp[1] += alpha * ((float)d[j * 2 + 1] - audio_lp[1]);
++      if (audio_ds_pos <= 0.0) {
++        int l = (int)audio_lp[0], r = (int)audio_lp[1];
++        out[n * 2] = (int16_t)(l < -32768 ? -32768 : l > 32767 ? 32767 : l);
++        out[n * 2 + 1] = (int16_t)(r < -32768 ? -32768 : r > 32767 ? 32767 : r);
++        audio_ds_pos += step;
++        if (++n == 2048) { audio_apply_fade(out, n); SDL_QueueAudio(audio_dev, out, (Uint32)(n * 4)); n = 0; }
++      }
++      audio_ds_pos -= 1.0;
++    }
++    if (n) { audio_apply_fade(out, n); SDL_QueueAudio(audio_dev, out, (Uint32)(n * 4)); }
++    audio_last[0] = d[frames * 2 - 2]; audio_last[1] = d[frames * 2 - 1];
++    return;
++  }
++  audio_lp[0] = (float)d[frames * 2 - 2]; audio_lp[1] = (float)d[frames * 2 - 1];
++  audio_ds_pos = 0.0;
++  if (audio_ratio == 1 && audio_fade_rem <= 0) { SDL_QueueAudio(audio_dev, d, (Uint32)(frames * 4)); return; }
++  if (audio_ratio == 1) {
++    while (frames) {
++      size_t n = frames > 2048 ? 2048 : frames;
++      memcpy(out, d, n * 4);
++      audio_apply_fade(out, n);
++      SDL_QueueAudio(audio_dev, out, (Uint32)(n * 4));
++      d += n * 2; frames -= n;
++    }
++    return;
++  }
+   size_t n = 0;
+-  double step = 1 / audio_ratio;
+   for (; audio_pos < (double)frames - 1; audio_pos += step) {
+     int i = (int)SDL_floor(audio_pos);
+     float f = (float)(audio_pos - i);
+     const int16_t *a = i < 0 ? audio_last : d + i * 2, *b = d + (i + 1) * 2;
+     out[n * 2] = (int16_t)(a[0] + (b[0] - a[0]) * f);
+     out[n * 2 + 1] = (int16_t)(a[1] + (b[1] - a[1]) * f);
+-    if (++n == 2048) { SDL_QueueAudio(audio_dev, out, (Uint32)(n * 4)); n = 0; }
+-  }
+-  if (n) SDL_QueueAudio(audio_dev, out, (Uint32)(n * 4));
++    if (++n == 2048) { audio_apply_fade(out, n); SDL_QueueAudio(audio_dev, out, (Uint32)(n * 4)); n = 0; }
++  }
++  if (n) { audio_apply_fade(out, n); SDL_QueueAudio(audio_dev, out, (Uint32)(n * 4)); }
+   audio_pos -= (double)frames;
+   audio_last[0] = d[frames * 2 - 2]; audio_last[1] = d[frames * 2 - 1];
+ }
+@@ -784,7 +837,8 @@
  static int settings_auto_width = -1;
  /* menu_speed (menu.c): "speed 1|2|4" */
  static int settings_autoupdate = 1;   /* AUTO UPDATE: a newer release downloads while the game runs (default yes) */
+-static const char *const wide_names[WIDE_CHOICES] = {"auto", "off", "16:9", "16:10", "18:9", "20:9"};
 +static int qs_active_slot = 0;        /* Touch Save/Load popout slot (0..7; follows last menu slot, default Slot 1) */
- static const char *const wide_names[WIDE_CHOICES] = {"auto", "off", "16:9", "16:10", "18:9", "20:9"};
++static const char *const wide_names[WIDE_CHOICES] = {"auto", "off", "16:9", "16:10", "18:9", "19.5:9", "20:9"};
  
  static void settings_load(void) {
-@@ -810,6 +811,7 @@
+   char path[1200]; snprintf(path, sizeof path, "%s/settings.txt", save_dir);
+@@ -810,6 +864,7 @@
      if (sscanf(line, "touch_size %d", &v) == 1 && v >= 50 && v <= 150) overlay_touch_size = v;
      if (sscanf(line, "touch_opacity %d", &v) == 1 && v >= 10 && v <= 100) overlay_touch_alpha = v;
      if (sscanf(line, "stick %d", &v) == 1 && (v == 0 || v == 1)) overlay_touch_stick = v;
@@ -440,7 +536,7 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
      overlay_layout_load(line);
    }
    fclose(f);
-@@ -827,7 +829,7 @@
+@@ -827,7 +882,7 @@
    fprintf(f, "auto_pause %d\n", menu_auto_pause);
    fprintf(f, "auto_res %d\n", menu_auto_res);
    fprintf(f, "pgxp %d\nfilter %s\n", menu_pgxp, filter_words[menu_filter >= FILTER_OFF && menu_filter <= FILTER_XBR ? menu_filter : FILTER_OFF]);
@@ -449,31 +545,56 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
    overlay_layout_save(f);
    fprintf(f, "auto_update %d\n", settings_autoupdate);
    fprintf(f, "language %s\n", lang_choice() < 0 ? "auto" : lang_code(lang_choice()));
-@@ -1906,6 +1908,14 @@
+@@ -1906,6 +1961,30 @@
  }
  #endif
  
 +static uint16_t apply_turbo(uint16_t raw) {
++  static int turbo_hold[16];
 +  uint16_t tb = raw & overlay_turbo_mask;
-+  if (!tb) return raw;
++  if (!tb) {
++    memset(turbo_hold, 0, sizeof turbo_hold);
++    overlay_turbo_fired = 0;
++    return raw;
++  }
 +  int p = overlay_turbo_frames > 0 ? overlay_turbo_frames : 3;
-+  bool on = ((core_frames / (long long)p) & 1LL) == 0;
-+  return on ? raw : (uint16_t)(raw & ~tb);
++  uint16_t out = (uint16_t)(raw & ~tb);
++  uint16_t fired = 0;
++  for (int i = 0; i < 16; i++) {
++    uint16_t bit = (uint16_t)(1u << i);
++    if (tb & bit) {
++      if ((turbo_hold[i] / p) % 2 == 0) { out |= bit; fired |= bit; }
++      turbo_hold[i]++;
++    } else {
++      turbo_hold[i] = 0;
++    }
++  }
++  overlay_turbo_fired = fired;
++  return out;
 +}
 +
  static void core_step(void) {
  #ifdef HORIZON_IOS
    Uint64 began = SDL_GetPerformanceCounter();
-@@ -2255,6 +2265,8 @@
+@@ -2255,6 +2334,9 @@
        if (eq && line[0] != '#') {
          *eq = 0;
          if (!strcmp(line, "stream")) { if (!stream_port) stream_port = atoi(eq + 1); }
 +        else if (!strcmp(line, "dual_dir")) { overlay_dual_dir = atoi(eq + 1) ? 1 : 0; }
 +        else if (!strcmp(line, "turbo_frames")) { int tf = atoi(eq + 1); if (tf >= 1 && tf <= 30) overlay_turbo_frames = tf; }
++        else if (!strcmp(line, "ff_mute")) { ff_mute = atoi(eq + 1) != 0; }
          else if (!strncmp(line, "online", 6)) { if (strcmp(line, "online") || !online_url[0]) online_option(line, eq + 1); }   /* (--online wins) */
          else set_option(SDL_strdup(line), SDL_strdup(eq + 1));
        }
-@@ -2615,6 +2627,7 @@
+@@ -2514,6 +2596,7 @@
+ #endif
+ 
+   const Uint32 bytes_per_sec = (Uint32)want.freq * 4;
++  audio_max_queue = bytes_per_sec / 6;   /* ~166 ms cap for smooth fast-forward audio */
+   /* the screen's refresh near the console's: the sound is stretched to it (audio_push) */
+   double audio_base = 0;
+   { SDL_DisplayMode m; double fps = av.timing.fps > 0 ? av.timing.fps : 59.82;
+@@ -2615,6 +2698,7 @@
          else if (a == MENU_SCREENSHOT) do_screenshot();
          else if (a == MENU_DIAG) do_diagnostics();
          else if (a == MENU_TOUCHPAD || a == MENU_SPEED || a == MENU_VOLUME || a == MENU_AUTOPAUSE || a == MENU_AUTORES) {
@@ -481,7 +602,7 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
            if (a == MENU_AUTORES && !menu_auto_res && ar_now != ar_cap) ar_apply(ar_cap);   /* NO: back to the chosen scale */
            settings_save();
          }
-@@ -2636,8 +2649,8 @@
+@@ -2636,8 +2720,8 @@
          }
          else if (a == MENU_EXPORT || a == MENU_IMPORT) card_action(a);
          else if (a == MENU_QS_OPEN) qs_refresh_menu();
@@ -492,7 +613,7 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
          else if (a == MENU_QS_DELETE) { qs_delete(menu_qs_slot); qs_refresh_menu(); menu_qs_result(QR_DELETED); }
  #ifdef __ANDROID__
          else if (a == MENU_UPDATE_START) {   /* the game is put away, the update screen starts, this process ends */
-@@ -2677,6 +2690,26 @@
+@@ -2677,6 +2761,26 @@
        boot_ms += SDL_GetTicks() - loop_ms;   /* the start's time leaves out the time in the menu */
        continue;
      }
@@ -519,7 +640,7 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
      if (restart_asked) {   /* a new memory card: the game starts again, fast, to read it */
        restart_asked = false;
        resume_drop();
-@@ -2686,16 +2719,17 @@
+@@ -2686,16 +2790,34 @@
        if (booting) SDL_GL_SetSwapInterval(0);
      }
      { int ww, wh; SDL_GL_GetDrawableSize(window, &ww, &wh); bits |= overlay_touch_bits(ww, wh); }
@@ -528,14 +649,33 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
 -     * start of the batch). The sound is muted then: playing every other frame's sound, or all of it faster, glitches; the
 -     * pitch and the pace of the music stay right at x1 */
 -    { int extra = !booting && game_started && menu_speed > 1 ? menu_speed - 1 : 0;
+-      static int was_fast; if (!!extra != was_fast) { was_fast = !!extra; if (audio_dev) SDL_ClearQueuedAudio(audio_dev); }
+-      audio_muted = extra > 0;
+-      for (int i = 0; i < extra; i++) core_step();
 +    pad2_bits = bits2;
 +    /* GAME SPEED: x2, x4 or custom touch 3X FF run that many of the console's frames for each one shown.
 +     * Hold-Turbo modulates locked buttons per core frame so 1X and 3X produce identical clean pulse widths. */
 +    int eff_speed = overlay_ff_active ? 3 : menu_speed;
 +    { int extra = !booting && game_started && eff_speed > 1 ? eff_speed - 1 : 0;
-       static int was_fast; if (!!extra != was_fast) { was_fast = !!extra; if (audio_dev) SDL_ClearQueuedAudio(audio_dev); }
-       audio_muted = extra > 0;
--      for (int i = 0; i < extra; i++) core_step();
++      static int was_speed = 1;
++      int cur_speed = extra + 1;
++      if (cur_speed != was_speed) {
++        was_speed = cur_speed;
++        audio_fade_rem = 64;
++        audio_ds_pos = 0.0;
++        audio_pos = 0.0;
++        if (audio_dev && (ff_mute || SDL_GetQueuedAudioSize(audio_dev) > bytes_per_sec / 7))
++          SDL_ClearQueuedAudio(audio_dev);
++        if (cur_speed == 1) audio_ratio = audio_base ? audio_base : 1.0;
++      }
++      audio_muted = extra > 0 && ff_mute;
++      if (extra > 0 && !ff_mute && audio_dev) {
++        double base_r = 1.0 / (double)cur_speed;
++        double target = (double)bytes_per_sec * 6 / 100;
++        double err = (target - (double)SDL_GetQueuedAudioSize(audio_dev)) / target;
++        if (err > 1.0) err = 1.0; else if (err < -1.0) err = -1.0;
++        audio_ratio = base_r * (1.0 + 0.08 * err);
++      }
 +      for (int i = 0; i < extra; i++) { pad_bits = apply_turbo(bits); core_step(); }
      }
      if (ar_test_ms_per_scale > 0 && frame < ar_test_slow_until) SDL_Delay((Uint32)(ar_test_ms_per_scale * ar_scales[ar_now]));   /* (tests) a slow machine */
@@ -543,7 +683,7 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
      core_step();
      frame++;
      qs_script_tick(frame);
-@@ -2737,7 +2771,7 @@
+@@ -2737,7 +2859,7 @@
        else if (now - ar_last >= 1000) {
          double fps = ar_frames_since * 1000.0 / (now - ar_last);
          double want = av.timing.fps > 0 ? av.timing.fps : 59.82;
@@ -552,7 +692,7 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
                        && now >= ar_settle_until && ar_n > 1;
          if (!active) { ar_bad = 0; ar_clean_ms = 0; }
          else if (fps < want * 0.88) { ar_bad++; ar_clean_ms = 0; }
-@@ -2789,7 +2823,7 @@
+@@ -2789,7 +2911,7 @@
       * by a frame; then the next frame runs without being shown, so the game and its music keep their pace and the
       * screen holds its picture one refresh longer. The queue counts at its highest over the last three frames: the
       * sound device takes it in bites of about 23 ms, so a single reading swings that much. */
@@ -561,6 +701,51 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
        static Uint32 q_seen[3]; static int q_at; static bool skipped;
        q_seen[q_at++ % 3] = SDL_GetQueuedAudioSize(audio_dev);
        Uint32 top = SDL_max(q_seen[0], SDL_max(q_seen[1], q_seen[2]));
+@@ -2804,7 +2926,7 @@
+       Sint64 due = (Sint64)((frame - f0) * 1000.0 / 59.82) - (Sint64)(SDL_GetTicks() - t0);
+       if (due > 0) SDL_Delay((Uint32)due);
+     }
+-    if (audio_dev && run_frames < 0) {
++    if (audio_dev && run_frames < 0 && eff_speed == 1) {
+       if (audio_base) {   /* stretched: the queue steered towards 60 ms, at most 0.5 % either way */
+         double target = (double)bytes_per_sec * 6 / 100, err = (target - (double)SDL_GetQueuedAudioSize(audio_dev)) / target;
+         audio_ratio = audio_base * (1 + 0.005 * (err > 1 ? 1 : err < -1 ? -1 : err));
+diff --git a/tools/player/menu.h b/tools/player/menu.h
+--- a/tools/player/menu.h
++++ b/tools/player/menu.h
+@@ -23,7 +23,7 @@
+ void menu_set_scales(const int *scales, int n, int now);   /* the resolution's choices, and the one in use */
+ /* the picture's shape: WIDE_AUTO (the screen's), WIDE_OFF (4:3, the original) or a fixed ratio; the game reads it at
+  * its start, so a new choice is used from the next start (the screen says so) */
+-enum { WIDE_AUTO, WIDE_OFF, WIDE_16_9, WIDE_16_10, WIDE_18_9, WIDE_20_9, WIDE_CHOICES };
++enum { WIDE_AUTO, WIDE_OFF, WIDE_16_9, WIDE_16_10, WIDE_18_9, WIDE_195_9, WIDE_20_9, WIDE_CHOICES };
+ extern int menu_wide;                 /* MENU_WIDE: the shape chosen (kept for the next start) */
+ void menu_set_wide(int chosen);       /* the shape in settings.txt */
+ void menu_show_first(bool ask_card);  /* the first start: (a memory card from before?) touch, or controller? */
+diff --git a/tools/player/menu.c b/tools/player/menu.c
+--- a/tools/player/menu.c
++++ b/tools/player/menu.c
+@@ -104,7 +104,8 @@
+ /* the aspect ratio's choices: the ratio as the card, the word under it what it is */
+ static const Card wide_cards[] = {{T_AUTO, -1, A_WIDE + WIDE_AUTO, T_THIS_SCREEN}, {T_R4_3, -1, A_WIDE + WIDE_OFF, T_ORIGINAL},
+                                   {T_R16_9, -1, A_WIDE + WIDE_16_9, T_WIDE}, {T_R16_10, -1, A_WIDE + WIDE_16_10, T_WIDE},
+-                                  {T_R18_9, -1, A_WIDE + WIDE_18_9, T_WIDE}, {T_R20_9, -1, A_WIDE + WIDE_20_9, T_WIDE}};
++                                  {T_R18_9, -1, A_WIDE + WIDE_18_9, T_WIDE}, {T_R195_9, -1, A_WIDE + WIDE_195_9, T_WIDE},
++                                  {T_R20_9, -1, A_WIDE + WIDE_20_9, T_WIDE}};
+ int menu_wide;
+ static int wide_running;   /* the shape this run started with */
+ /* the touch pad's choices: each card shows a button at that size or opacity */
+diff --git a/tools/player/lang_strings.def b/tools/player/lang_strings.def
+--- a/tools/player/lang_strings.def
++++ b/tools/player/lang_strings.def
+@@ -89,6 +89,7 @@
+ S(T_R16_9, "16:9")
+ S(T_R16_10, "16:10")
+ S(T_R18_9, "18:9")
++S(T_R195_9, "19.5:9")
+ S(T_R20_9, "20:9")
+ L(T_THIS_SCREEN, "THIS SCREEN", "ESTA PANTALLA", "ESTA TELA", "CET ÉCRAN", "DIESER BILDSCHIRM", "QUESTO SCHERMO", "この画面", "AQUESTA PANTALLA", "本屏幕", "LAYAR INI")
+ L(T_WIDE, "WIDE", "ANCHO", "LARGO", "LARGE", "BREIT", "LARGO", "ワイド", "AMPLE", "宽屏", "LEBAR")
 diff --git a/tools/player/ios/build_ipa.py b/tools/player/ios/build_ipa.py
 --- a/tools/player/ios/build_ipa.py
 +++ b/tools/player/ios/build_ipa.py
