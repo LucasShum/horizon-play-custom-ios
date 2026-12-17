@@ -11,9 +11,11 @@ on:
       macos_runner:
         description: 'GitHub hosted macOS runner label'
         required: false
-        default: 'macos-26'
+        default: 'macos-15-intel'
         type: choice
         options:
+          - macos-15-intel
+          - macos-26-intel
           - macos-26
           - macos-15
 
@@ -48,8 +50,8 @@ jobs:
 
   ios:
     needs: openbios
-    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
-    timeout-minutes: 15
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
+    timeout-minutes: 20
     steps:
       - name: Checkout patch repo
         uses: actions/checkout@v4
