@@ -140,8 +140,8 @@ diff --git a/tools/player/overlay.c b/tools/player/overlay.c
 -    {I_MENU, -1, W / 2, menu_y, 0.1f * s, 0.1f * s},   /* Horizon Play's menu: always last, never moved */
 +    {I_SEL_C, RETRO_DEVICE_ID_JOYPAD_SELECT, sel_x, bot_y, util, util},
 +    {I_STA_C, RETRO_DEVICE_ID_JOYPAD_START, sta_x, bot_y, util, util},
-+    {I_FF, -2, ff_x, bot_y, util, util},       /* custom 3X hold / double-tap lock fast-forward */
-+    {I_TURBO, -3, tb_x, tb_y, tb_sz, tb_sz},   /* custom Hold-Turbo modifier */
++    {I_FF, -2, tb_x, tb_y, tb_sz, tb_sz},      /* custom 3X hold / double-tap lock fast-forward (big lower-right) */
++    {I_TURBO, -3, ff_x, bot_y, util, util},    /* custom Hold-Turbo modifier (bottom row, same size as SEL/MENU/DSK/STA) */
 +    {I_DISK, -4, dsk_x, bot_y, util, util},    /* custom Disk Save/Load popout toggle (item 15) */
 +    {I_MENU, -1, men_x, bot_y, util, util},    /* Horizon Play's menu: always last in controls[], movable via item 14 */
    };
