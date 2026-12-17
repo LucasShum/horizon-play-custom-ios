@@ -8,6 +8,14 @@ on:
         required: false
         default: 'd0332fa5bbc072d80e8e4538fe372c8a9d87270b'
         type: string
+      macos_runner:
+        description: 'GitHub hosted macOS runner label'
+        required: false
+        default: 'macos-26'
+        type: choice
+        options:
+          - macos-26
+          - macos-15
 
 concurrency:
   group: custom-ios-${{ github.ref }}
@@ -40,7 +48,7 @@ jobs:
 
   ios:
     needs: openbios
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
     timeout-minutes: 15
     steps:
       - name: Checkout patch repo
