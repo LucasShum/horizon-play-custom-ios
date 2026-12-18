@@ -428,7 +428,33 @@ diff --git a/tools/player/overlay.c b/tools/player/overlay.c
 diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
 --- a/tools/player/horizon_play.c
 +++ b/tools/player/horizon_play.c
-@@ -284,6 +284,7 @@
+@@ -119,6 +119,7 @@
+ typedef void(APIENTRY *p_ReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *);
+ typedef void(APIENTRY *p_Disable)(GLenum);
+ typedef void(APIENTRY *p_ColorMask)(GLboolean, GLboolean, GLboolean, GLboolean);
++typedef void(APIENTRY *p_Flush)(void);
+ typedef GLenum(APIENTRY *p_GetError)(void);
+ 
+ static struct {
+@@ -129,7 +130,7 @@
+   p_BlitFramebuffer BlitFramebuffer; p_GenTextures GenTextures; p_DeleteTextures DeleteTextures;
+   p_BindTexture BindTexture; p_TexImage2D TexImage2D; p_TexSubImage2D TexSubImage2D; p_TexParameteri TexParameteri;
+   p_PixelStorei PixelStorei; p_Viewport Viewport; p_ClearColor ClearColor; p_Clear Clear; p_ReadPixels ReadPixels;
+-  p_Disable Disable; p_ColorMask ColorMask; p_GetError GetError;
++  p_Disable Disable; p_ColorMask ColorMask; p_Flush Flush; p_GetError GetError;
+ } gl;
+ 
+ static bool load_gl(void) {
+@@ -137,7 +138,7 @@
+   L(GenFramebuffers) L(DeleteFramebuffers) L(BindFramebuffer) L(FramebufferTexture2D) L(GenRenderbuffers)
+   L(DeleteRenderbuffers) L(BindRenderbuffer) L(RenderbufferStorage) L(FramebufferRenderbuffer) L(BlitFramebuffer)
+   L(GenTextures) L(DeleteTextures) L(BindTexture) L(TexImage2D) L(TexSubImage2D) L(TexParameteri) L(PixelStorei)
+-  L(Viewport) L(ClearColor) L(Clear) L(ReadPixels) L(Disable) L(ColorMask) L(GetError)
++  L(Viewport) L(ClearColor) L(Clear) L(ReadPixels) L(Disable) L(ColorMask) L(Flush) L(GetError)
+ #undef L
+   return true;
+ }
+@@ -284,6 +285,7 @@
    case WIDE_16_9: ratio = 16.0 / 9; break;
    case WIDE_16_10: ratio = 16.0 / 10; break;
    case WIDE_18_9: ratio = 18.0 / 9; break;
@@ -436,7 +462,145 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
    case WIDE_20_9: ratio = 20.0 / 9; break;
    default: {   /* the screen's own shape, in landscape */
      int lo = w < h ? w : h, hi = w < h ? h : w;
-@@ -709,23 +710,75 @@
+@@ -344,6 +346,76 @@
+   screen_fbo = wm.info.uikit.framebuffer; screen_rbo = wm.info.uikit.colorbuffer;
+   screen_window = (id)wm.info.uikit.window;
+   SDL_Log("screen: framebuffer %u, renderbuffer %u", screen_fbo, screen_rbo);
++}
++/* iOS Extended Display (AirPlay / HDMI): TV renders pure letterboxed game frame via shared EAGLSharegroup texture;
++ * iPhone renders pure black + touch controls / menu. Disable via options.txt "ext_display=0". */
++static bool ext_display_enabled = true;
++static SDL_Window *ext_window;
++static SDL_GLContext ext_glctx;
++static GLuint ext_screen_fbo, ext_screen_rbo, ext_read_fbo;
++static void ext_display_close(void) {
++  if (ext_window && ext_glctx) {
++    if (ext_read_fbo && SDL_GL_MakeCurrent(ext_window, ext_glctx) == 0) {
++      gl.DeleteFramebuffers(1, &ext_read_fbo);
++      ext_read_fbo = 0;
++    }
++    SDL_GL_DeleteContext(ext_glctx);
++    ext_glctx = NULL;
++  }
++  if (ext_window) {
++    SDL_DestroyWindow(ext_window);
++    ext_window = NULL;
++    SDL_Log("ext_display: disconnected");
++  }
++  ext_screen_fbo = ext_screen_rbo = 0;
++  if (window && glctx) {
++    SDL_GL_MakeCurrent(window, glctx);
++    gl.BindFramebuffer(GL_FRAMEBUFFER, screen_fbo);
++    gl.BindRenderbuffer(GL_RENDERBUFFER, screen_rbo);
++  }
++}
++static void ext_display_sync(void) {
++  if (!window || !glctx) return;
++  int nd = SDL_GetNumVideoDisplays();
++  if (!ext_display_enabled || nd <= 1) {
++    if (ext_window) ext_display_close();
++    return;
++  }
++  if (ext_window) return;
++  SDL_DisplayMode edm;
++  int ew = 1920, eh = 1080;
++  if (SDL_GetCurrentDisplayMode(1, &edm) == 0 && edm.w > 0 && edm.h > 0) { ew = edm.w; eh = edm.h; }
++  SDL_GL_MakeCurrent(window, glctx);
++  SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
++  ext_window = SDL_CreateWindow("Digimon World: Horizon TV",
++                                SDL_WINDOWPOS_UNDEFINED_DISPLAY(1), SDL_WINDOWPOS_UNDEFINED_DISPLAY(1),
++                                ew, eh, SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_ALLOW_HIGHDPI);
++  if (!ext_window) {
++    SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0);
++    SDL_Log("ext_display: create window failed: %s", SDL_GetError());
++    return;
++  }
++  ext_glctx = SDL_GL_CreateContext(ext_window);
++  SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0);
++  if (!ext_glctx) {
++    SDL_Log("ext_display: create shared GL context failed: %s", SDL_GetError());
++    SDL_DestroyWindow(ext_window); ext_window = NULL;
++    SDL_GL_MakeCurrent(window, glctx);
++    return;
++  }
++  SDL_GL_SetSwapInterval(0);   /* avoid double-vsync 30 fps stall */
++  SDL_SysWMinfo ewm; SDL_VERSION(&ewm.version);
++  if (SDL_GetWindowWMInfo(ext_window, &ewm)) {
++    ext_screen_fbo = ewm.info.uikit.framebuffer;
++    ext_screen_rbo = ewm.info.uikit.colorbuffer;
++  }
++  gl.GenFramebuffers(1, &ext_read_fbo);
++  SDL_GL_MakeCurrent(window, glctx);
++  gl.BindFramebuffer(GL_FRAMEBUFFER, screen_fbo);
++  gl.BindRenderbuffer(GL_RENDERBUFFER, screen_rbo);
++  SDL_RaiseWindow(window);
++  int dw = 0, dh = 0; SDL_GL_GetDrawableSize(ext_window, &dw, &dh);
++  SDL_Log("ext_display: connected display 1 of %d (%dx%d drawable, fbo=%u rbo=%u)", nd, dw, dh, ext_screen_fbo, ext_screen_rbo);
+ }
+ #endif
+ 
+@@ -549,7 +621,11 @@
+   gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, screen_fbo);
+   gl.Viewport(0, 0, ww, wh);
+   gl.ClearColor(0, 0, 0, 1); gl.Clear(GL_COLOR_BUFFER_BIT);
+-  if (have_frame && frame_w && frame_h && !booting) {   /* (the BIOS's own start, its cube, is never shown) */
++  bool ext_active = false;
++#ifdef HORIZON_IOS
++  ext_active = ext_window != NULL && ext_glctx != NULL;
++#endif
++  if (have_frame && frame_w && frame_h && !booting && !ext_active) {   /* (when ext_active, phone stays pure black) */
+     float aspect = av.geometry.aspect_ratio > 0 ? av.geometry.aspect_ratio : (float)frame_w / frame_h;
+     int sx = 0, sw = (int)frame_w;   /* the part of the frame shown: all of it */
+ #ifdef HORIZON_PHONE
+@@ -574,6 +650,9 @@
+     static int checked;
+     if (!checked++) { GLenum e = gl.GetError(); if (e) SDL_Log("first frame: GL error 0x%x", e); }
+   }
++#ifdef HORIZON_IOS
++  if (ext_active) { screen_insets(wh); overlay_pic_bottom = 0; }
++#endif
+   overlay_draw(ww, wh);
+   online_preview_draw(ww, wh);
+   if (last && screenshot_path) save_screenshot(screenshot_path);
+@@ -584,6 +663,37 @@
+ #endif
+   SDL_GL_SwapWindow(window);
+ #ifdef HORIZON_IOS
++  if (ext_active) {
++    GLuint src_tex = (have_frame && frame_w && frame_h && !booting) ? (frame_is_hw ? fbo_tex : sw_tex) : 0;
++    gl.Flush();   /* ensure EAGLSharegroup texture writes from glctx are visible to ext_glctx */
++    if (SDL_GL_MakeCurrent(ext_window, ext_glctx) == 0) {
++      int ew, eh; SDL_GL_GetDrawableSize(ext_window, &ew, &eh);
++      gl.Disable(GL_SCISSOR_TEST);
++      gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++      gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, ext_screen_fbo);
++      gl.Viewport(0, 0, ew, eh);
++      gl.ClearColor(0, 0, 0, 1); gl.Clear(GL_COLOR_BUFFER_BIT);
++      if (src_tex && ext_read_fbo && ew > 0 && eh > 0) {
++        float aspect = av.geometry.aspect_ratio > 0 ? av.geometry.aspect_ratio : (float)frame_w / frame_h;
++        int dw = ew, dh = (int)(ew / aspect + 0.5f);
++        if (dh > eh) { dh = eh; dw = (int)(eh * aspect + 0.5f); }
++        int dx = (ew - dw) / 2, dy = (eh - dh) / 2;
++        gl.BindFramebuffer(GL_READ_FRAMEBUFFER, ext_read_fbo);
++        gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src_tex, 0);
++        if (frame_is_hw && hw.bottom_left_origin)
++          gl.BlitFramebuffer(0, 0, (int)frame_w, (int)frame_h, dx, dy, dx + dw, dy + dh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
++        else
++          gl.BlitFramebuffer(0, 0, (int)frame_w, (int)frame_h, dx, dy + dh, dx + dw, dy, GL_COLOR_BUFFER_BIT, GL_LINEAR);
++        gl.BindFramebuffer(GL_READ_FRAMEBUFFER, ext_screen_fbo);
++      }
++      gl.BindFramebuffer(GL_FRAMEBUFFER, ext_screen_fbo);
++      gl.BindRenderbuffer(GL_RENDERBUFFER, ext_screen_rbo);
++      SDL_GL_SwapWindow(ext_window);
++      SDL_GL_MakeCurrent(window, glctx);
++      gl.BindFramebuffer(GL_FRAMEBUFFER, screen_fbo);
++      gl.BindRenderbuffer(GL_RENDERBUFFER, screen_rbo);
++    }
++  }
+   shown_sum += SDL_GetPerformanceCounter() - began; shown_n++;
+ #endif
+ }
+@@ -709,23 +819,75 @@
   * the pace, see the main loop). */
  static double audio_ratio = 1, audio_pos = -1;   /* audio_pos: the read position, -1 = the previous batch's last */
  static int16_t audio_last[2];
@@ -518,7 +682,7 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
    audio_pos -= (double)frames;
    audio_last[0] = d[frames * 2 - 2]; audio_last[1] = d[frames * 2 - 1];
  }
-@@ -784,7 +837,8 @@
+@@ -784,7 +946,8 @@
  static int settings_auto_width = -1;
  /* menu_speed (menu.c): "speed 1|2|4" */
  static int settings_autoupdate = 1;   /* AUTO UPDATE: a newer release downloads while the game runs (default yes) */
@@ -528,7 +692,7 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
  
  static void settings_load(void) {
    char path[1200]; snprintf(path, sizeof path, "%s/settings.txt", save_dir);
-@@ -810,6 +864,7 @@
+@@ -810,6 +973,7 @@
      if (sscanf(line, "touch_size %d", &v) == 1 && v >= 50 && v <= 150) overlay_touch_size = v;
      if (sscanf(line, "touch_opacity %d", &v) == 1 && v >= 10 && v <= 100) overlay_touch_alpha = v;
      if (sscanf(line, "stick %d", &v) == 1 && (v == 0 || v == 1)) overlay_touch_stick = v;
@@ -536,7 +700,7 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
      overlay_layout_load(line);
    }
    fclose(f);
-@@ -827,7 +882,7 @@
+@@ -827,7 +991,7 @@
    fprintf(f, "auto_pause %d\n", menu_auto_pause);
    fprintf(f, "auto_res %d\n", menu_auto_res);
    fprintf(f, "pgxp %d\nfilter %s\n", menu_pgxp, filter_words[menu_filter >= FILTER_OFF && menu_filter <= FILTER_XBR ? menu_filter : FILTER_OFF]);
@@ -545,7 +709,42 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
    overlay_layout_save(f);
    fprintf(f, "auto_update %d\n", settings_autoupdate);
    fprintf(f, "language %s\n", lang_choice() < 0 ? "auto" : lang_code(lang_choice()));
-@@ -1906,6 +1961,30 @@
+@@ -897,14 +1061,32 @@
+       SDL_free(e.drop.file);
+       break;
+     case SDL_WINDOWEVENT:
++      if (window && e.window.windowID != SDL_GetWindowID(window)) break;
+       if (e.window.event == SDL_WINDOWEVENT_MINIMIZED) paused = true;
+       else if (e.window.event == SDL_WINDOWEVENT_RESTORED || e.window.event == SDL_WINDOWEVENT_SHOWN) paused = false;
+-      else if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST && menu_auto_pause) focus_paused = true;   /* AUTO PAUSE */
++      else if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST && menu_auto_pause) {
++#ifdef HORIZON_IOS
++        if (!ext_window) focus_paused = true;
++#else
++        focus_paused = true;
++#endif
++      }
+       else if (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) focus_paused = false;
+       break;
++#ifdef HORIZON_IOS
++    case SDL_DISPLAYEVENT:
++      if (e.display.event == SDL_DISPLAYEVENT_CONNECTED || e.display.event == SDL_DISPLAYEVENT_DISCONNECTED)
++        ext_display_sync();
++      break;
++#endif
+     case SDL_APP_WILLENTERBACKGROUND: paused = true; card_save(); resume_save(); break;
+     case SDL_APP_TERMINATING: card_save(); break;
+-    case SDL_APP_DIDENTERFOREGROUND: paused = false; resume_drop(); break;   /* still alive: no need for it */
++    case SDL_APP_DIDENTERFOREGROUND:
++      paused = false; resume_drop();
++#ifdef HORIZON_IOS
++      ext_display_sync();
++#endif
++      break;   /* still alive: no need for it */
+     }
+   }
+ }
+@@ -1906,6 +2088,30 @@
  }
  #endif
  
@@ -576,17 +775,28 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
  static void core_step(void) {
  #ifdef HORIZON_IOS
    Uint64 began = SDL_GetPerformanceCounter();
-@@ -2255,6 +2334,9 @@
+@@ -2255,6 +2461,12 @@
        if (eq && line[0] != '#') {
          *eq = 0;
          if (!strcmp(line, "stream")) { if (!stream_port) stream_port = atoi(eq + 1); }
 +        else if (!strcmp(line, "dual_dir")) { overlay_dual_dir = atoi(eq + 1) ? 1 : 0; }
 +        else if (!strcmp(line, "turbo_frames")) { int tf = atoi(eq + 1); if (tf >= 1 && tf <= 30) overlay_turbo_frames = tf; }
 +        else if (!strcmp(line, "ff_mute")) { ff_mute = atoi(eq + 1) != 0; }
++#ifdef HORIZON_IOS
++        else if (!strcmp(line, "ext_display")) { ext_display_enabled = atoi(eq + 1) != 0; }
++#endif
          else if (!strncmp(line, "online", 6)) { if (strcmp(line, "online") || !online_url[0]) online_option(line, eq + 1); }   /* (--online wins) */
          else set_option(SDL_strdup(line), SDL_strdup(eq + 1));
        }
-@@ -2514,6 +2596,7 @@
+@@ -2349,6 +2561,7 @@
+   if (!glctx || !load_gl()) { SDL_Log("no OpenGL context: %s", SDL_GetError()); fail(tr(MB_TITLE), tr(MB_NO_GL)); return 1; }
+ #ifdef HORIZON_IOS
+   screen_find();
++  ext_display_sync();
+ #endif
+   if (!overlay_init()) SDL_Log("no touch pad: its drawing could not be set up");
+   SDL_GL_SetSwapInterval(1);
+@@ -2514,6 +2727,7 @@
  #endif
  
    const Uint32 bytes_per_sec = (Uint32)want.freq * 4;
@@ -594,7 +804,7 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
    /* the screen's refresh near the console's: the sound is stretched to it (audio_push) */
    double audio_base = 0;
    { SDL_DisplayMode m; double fps = av.timing.fps > 0 ? av.timing.fps : 59.82;
-@@ -2615,6 +2698,7 @@
+@@ -2615,6 +2829,7 @@
          else if (a == MENU_SCREENSHOT) do_screenshot();
          else if (a == MENU_DIAG) do_diagnostics();
          else if (a == MENU_TOUCHPAD || a == MENU_SPEED || a == MENU_VOLUME || a == MENU_AUTOPAUSE || a == MENU_AUTORES) {
@@ -602,7 +812,7 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
            if (a == MENU_AUTORES && !menu_auto_res && ar_now != ar_cap) ar_apply(ar_cap);   /* NO: back to the chosen scale */
            settings_save();
          }
-@@ -2636,8 +2720,8 @@
+@@ -2636,8 +2851,8 @@
          }
          else if (a == MENU_EXPORT || a == MENU_IMPORT) card_action(a);
          else if (a == MENU_QS_OPEN) qs_refresh_menu();
@@ -613,7 +823,7 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
          else if (a == MENU_QS_DELETE) { qs_delete(menu_qs_slot); qs_refresh_menu(); menu_qs_result(QR_DELETED); }
  #ifdef __ANDROID__
          else if (a == MENU_UPDATE_START) {   /* the game is put away, the update screen starts, this process ends */
-@@ -2677,6 +2761,26 @@
+@@ -2677,6 +2892,26 @@
        boot_ms += SDL_GetTicks() - loop_ms;   /* the start's time leaves out the time in the menu */
        continue;
      }
@@ -640,7 +850,7 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
      if (restart_asked) {   /* a new memory card: the game starts again, fast, to read it */
        restart_asked = false;
        resume_drop();
-@@ -2686,16 +2790,34 @@
+@@ -2686,16 +2921,34 @@
        if (booting) SDL_GL_SetSwapInterval(0);
      }
      { int ww, wh; SDL_GL_GetDrawableSize(window, &ww, &wh); bits |= overlay_touch_bits(ww, wh); }
@@ -683,7 +893,7 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
      core_step();
      frame++;
      qs_script_tick(frame);
-@@ -2737,7 +2859,7 @@
+@@ -2737,7 +2990,7 @@
        else if (now - ar_last >= 1000) {
          double fps = ar_frames_since * 1000.0 / (now - ar_last);
          double want = av.timing.fps > 0 ? av.timing.fps : 59.82;
@@ -692,7 +902,7 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
                        && now >= ar_settle_until && ar_n > 1;
          if (!active) { ar_bad = 0; ar_clean_ms = 0; }
          else if (fps < want * 0.88) { ar_bad++; ar_clean_ms = 0; }
-@@ -2789,7 +2911,7 @@
+@@ -2789,7 +3042,7 @@
       * by a frame; then the next frame runs without being shown, so the game and its music keep their pace and the
       * screen holds its picture one refresh longer. The queue counts at its highest over the last three frames: the
       * sound device takes it in bites of about 23 ms, so a single reading swings that much. */
@@ -701,7 +911,7 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
        static Uint32 q_seen[3]; static int q_at; static bool skipped;
        q_seen[q_at++ % 3] = SDL_GetQueuedAudioSize(audio_dev);
        Uint32 top = SDL_max(q_seen[0], SDL_max(q_seen[1], q_seen[2]));
-@@ -2804,7 +2926,7 @@
+@@ -2804,7 +3057,7 @@
        Sint64 due = (Sint64)((frame - f0) * 1000.0 / 59.82) - (Sint64)(SDL_GetTicks() - t0);
        if (due > 0) SDL_Delay((Uint32)due);
      }
@@ -710,6 +920,16 @@ diff --git a/tools/player/horizon_play.c b/tools/player/horizon_play.c
        if (audio_base) {   /* stretched: the queue steered towards 60 ms, at most 0.5 % either way */
          double target = (double)bytes_per_sec * 6 / 100, err = (target - (double)SDL_GetQueuedAudioSize(audio_dev)) / target;
          audio_ratio = audio_base * (1 + 0.005 * (err > 1 ? 1 : err < -1 ? -1 : err));
+@@ -2824,6 +3077,9 @@
+   sh_stop();
+   core.deinit();
+   if (audio_dev) SDL_CloseAudioDevice(audio_dev);
++#ifdef HORIZON_IOS
++  ext_display_close();
++#endif
+   SDL_GL_DeleteContext(glctx);
+   SDL_DestroyWindow(window);
+   SDL_Quit();
 diff --git a/tools/player/menu.h b/tools/player/menu.h
 --- a/tools/player/menu.h
 +++ b/tools/player/menu.h
